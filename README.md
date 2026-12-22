@@ -69,8 +69,9 @@ titles) match within ±2 years; the DOI, ISSNs and full author list come from th
 used only if it matches exactly one journal. Anything else is marked **Unresolved** — nothing is guessed.
 
 ## Speed
-Results are cached for 30 days, so reopening a profile is instant. A first full analysis takes about one second per
-paper: Crossref allows one title search per second, and Scopus requests are paced.
+Results are cached for 30 days, so reopening a profile is instant. On a first analysis the pace follows the quota
+Crossref announces in its answers, and Scopus requests are spaced. Crossref requests carry the developer's contact
+address (Crossref's "polite" pool, which is faster); nothing about the person using the extension is sent.
 
 ## Article pages
 Open any article (ScienceDirect, Springer, IEEE, MDPI, Wiley, T&F …) and click the icon, or search by ISSN, DOI or

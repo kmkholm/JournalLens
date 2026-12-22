@@ -472,14 +472,40 @@ async function mjlLookup(issns, force) {
 }
 
 // ---------- Crossref ----------
-// Crossref's public pool allows one search per second and a few single-record reads per second, one at a time.
-// Going faster only earns HTTP 429, which used to leave papers "Unresolved".
+// Crossref paces callers by pool. Requests that carry a contact address join the "polite" pool, which has a higher
+// quota; the address sent is the developer contact published in the manifest, never anything of the person using it.
+// The real quota is read from every answer (x-rate-limit-* and x-concurrency-limit), so the pace follows Crossref.
+const CONTACT = (chrome.runtime.getManifest().author || {}).email || '';
+const crQuota = { search: { gap: 1050, lanes: 1 }, record: { gap: 220, lanes: 1 } };      // safe start: public-pool values
+const crState = { search: { last: 0, active: 0, wait: [] }, record: { last: 0, active: 0, wait: [] } };
+function crLearn(kind, r) {
+  const lim = parseInt(r.headers.get('x-rate-limit-limit') || '', 10);
+  const iv = parseInt(r.headers.get('x-rate-limit-interval') || '', 10);          // e.g. "1s"
+  const conc = parseInt(r.headers.get('x-concurrency-limit') || '', 10);
+  if (lim > 0 && iv > 0) crQuota[kind].gap = Math.max(120, Math.ceil(iv * 1000 / lim * 1.1));
+  if (conc > 0) crQuota[kind].lanes = Math.max(1, Math.min(conc, 3));
+}
+async function crSlot(kind) {
+  const q = crQuota[kind], st = crState[kind];
+  while (st.active >= q.lanes) await new Promise(res => st.wait.push(res));
+  st.active++;
+  const at = Math.max(Date.now(), st.last + q.gap);      // starts are spaced, however many run at once
+  st.last = at;
+  if (at > Date.now()) await sleep(at - Date.now());
+}
+function crDone(kind) { const st = crState[kind]; st.active--; const w = st.wait.shift(); if (w) w(); }
+
 async function crossref(path) {
-  const search = /[?&]query/.test(path);
-  const ask = () => serial(search ? 'crossrefSearch' : 'crossrefRecord', search ? 1050 : 220,
-    () => fetch('https://api.crossref.org' + path, { headers: { Accept: 'application/json' } }), true);
+  const kind = /[?&]query/.test(path) ? 'search' : 'record';
+  const url = 'https://api.crossref.org' + path + (CONTACT ? (path.includes('?') ? '&' : '?') + 'mailto=' + encodeURIComponent(CONTACT) : '');
+  const ask = async () => {
+    await crSlot(kind);
+    try { const r = await fetch(url, { headers: { Accept: 'application/json' } }); crLearn(kind, r); return r; }
+    finally { crDone(kind); }
+  };
   let r = await ask();
   for (let i = 1; (r.status === 429 || r.status >= 500) && i <= 4; i++) {
+    if (r.status === 429) crQuota[kind] = { gap: Math.max(crQuota[kind].gap, 1050), lanes: 1 };     // told to slow down: do
     const after = parseInt(r.headers.get('retry-after') || '', 10);
     await sleep(Math.min(20000, (after > 0 ? after * 1000 : 0) + 1500 * i));
     r = await ask();
@@ -699,6 +725,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       case 'journalByName': return journalByName(msg.name);
       case 'core': return coreLookup(msg);
       case 'selfTest': return selfTest(msg.which);
+      case 'crossrefPace': return { contact: !!CONTACT, quota: crQuota };
       case 'scopusReset': scopusLoginFailAt = 0; warmFailAt = 0; return { ok: true };
       case 'listInfo': { const db = await sourceDb(); return { label: db.meta.label, sources: db.meta.sources }; }
       default: return { error: 'unknown' };
