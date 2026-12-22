@@ -103,3 +103,35 @@ chrome.storage.local.get('jcrMeta').then(({ jcrMeta }) => {
 $('#ver').textContent = 'v' + chrome.runtime.getManifest().version;
 chrome.storage.sync.get({ scholarAuto: true }).then(({ scholarAuto }) => { $('#auto').checked = scholarAuto; });
 $('#auto').onchange = e => chrome.storage.sync.set({ scholarAuto: e.target.checked });
+chrome.storage.sync.get({ scholarAll: true }).then(({ scholarAll }) => { $('#all').checked = scholarAll; });
+$('#all').onchange = e => chrome.storage.sync.set({ scholarAll: e.target.checked });
+
+// ---------- connection check ----------
+const HELP = {
+  list: 'Reinstall the extension: the folder you loaded is incomplete (the "data" folder is missing).',
+  crossref: 'api.crossref.org is not reachable from this network. Check the connection or the proxy.',
+  scopus: 'Open scopus.com once in this browser (no account is needed), wait until the page has loaded, then run the check again.',
+  mjl: 'Open mjl.clarivate.com once in this browser, then run the check again.',
+  core: 'portal.core.edu.au is not reachable from this network. Only conference ranks are affected.'
+};
+async function runCheck() {
+  const btn = $('#runCheck');
+  btn.disabled = true; $('#chkNote').textContent = 'Two background tabs may open and close during the check.';
+  const rows = [...document.querySelectorAll('table.chk tr')];
+  rows.forEach(tr => { tr.querySelector('.badge').className = 'badge info'; tr.querySelector('.badge').textContent = 'Checking…'; tr.querySelector('.n').textContent = ''; });
+  await Promise.all(rows.map(async tr => {
+    const which = tr.dataset.t;
+    let r;
+    try { r = await chrome.runtime.sendMessage({ type: 'selfTest', which }); } catch (e) { r = { ok: false, note: String(e.message || e) }; }
+    r = r || { ok: false, note: 'no answer from the extension' };
+    const b = tr.querySelector('.badge');
+    b.className = 'badge ' + (r.ok ? 'ok' : 'no'); b.textContent = r.ok ? 'Working' : 'Failed';
+    tr.querySelector('.n').textContent = r.ok ? `${r.note || ''}${r.ms ? ` · ${(r.ms / 1000).toFixed(1)} s` : ''}` : `${HELP[which]}${r.note ? ` (${r.note})` : ''}`;
+  }));
+  btn.disabled = false; $('#chkNote').textContent = '';
+}
+$('#runCheck').onclick = runCheck;
+chrome.runtime.sendMessage({ type: 'listInfo' }).then(r => {
+  if (r && r.label) $('#listInfo').textContent = `Bundled Scopus source list: ${r.label} · ${r.sources.toLocaleString('en-US')} sources (Elsevier's official source title list)`;
+}).catch(() => {});
+if (new URLSearchParams(location.search).get('welcome')) { $('#welcome').hidden = false; runCheck(); }

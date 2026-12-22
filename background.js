@@ -3,6 +3,8 @@
 //   Master Journal List      -> Web of Science Core Collection index (Clarivate)
 //   Crossref                 -> author order, ISSNs, journal title (publisher deposit)
 //   JCR file imported by user -> Journal Impact Factor (Clarivate's own export)
+//   data/scopus-sources.tsv  -> Elsevier's official Scopus source title list, bundled: ISSN -> source id,
+//                               active / inactive / discontinued, coverage, publisher (works with no network)
 
 const SCOPUS = 'https://www.scopus.com';
 const DAY = 86400000;
@@ -22,12 +24,13 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // One request at a time per service with a gap: Scopus throttles bursts, Crossref asks for polite use.
 const lanes = {};
-function serial(name, gap, fn) {
+function serial(name, gap, fn, fromStart) {       // fromStart: the gap runs from request start (a per-second quota), not from its end
   const lane = lanes[name] || (lanes[name] = { p: Promise.resolve(), last: 0 });
   const run = lane.p.then(async () => {
     const wait = lane.last + gap - Date.now();
     if (wait > 0) await sleep(wait);
-    try { return await fn(); } finally { lane.last = Date.now(); }
+    if (fromStart) lane.last = Date.now();
+    try { return await fn(); } finally { if (!fromStart) lane.last = Date.now(); }
   });
   lane.p = run.catch(() => {});
   return run;
@@ -81,6 +84,56 @@ async function tabRun(tabId, func, args = []) {
   return r ? r.result : undefined;
 }
 const pageText = () => ({ host: location.host, href: location.href, text: document.body ? document.body.innerText : '', html: document.documentElement.outerHTML });
+
+// ---------- bundled official Scopus source list ----------
+let srcDb = null;
+function sourceDb() {
+  if (srcDb) return srcDb;
+  srcDb = (async () => {
+    const [text, meta] = await Promise.all([
+      fetch(chrome.runtime.getURL('data/scopus-sources.tsv')).then(r => r.text()),
+      fetch(chrome.runtime.getURL('data/scopus-meta.json')).then(r => r.json())]);
+    // line layout: id, issn, eissn, flags (A/I, D, O), first year, last year, discontinuation year, type, title, publisher, ASJC codes
+    const byIssn = new Map(), active = new Set();
+    let pos = 0;
+    while (pos < text.length) {
+      let end = text.indexOf('\n', pos); if (end < 0) end = text.length;
+      const t1 = text.indexOf('\t', pos), t2 = text.indexOf('\t', t1 + 1), t3 = text.indexOf('\t', t2 + 1);
+      const isActive = text.charCodeAt(t3 + 1) === 65;      // 'A'
+      for (const k of [text.slice(t1 + 1, t2), text.slice(t2 + 1, t3)]) {
+        if (!k) continue;
+        // the same ISSN can sit on an old inactive record and on its active successor: the active one wins
+        if (!byIssn.has(k) || (isActive && !active.has(k))) { byIssn.set(k, pos); if (isActive) active.add(k); }
+      }
+      pos = end + 1;
+    }
+    return { text, meta, byIssn };
+  })();
+  srcDb.catch(() => { srcDb = null; });
+  return srcDb;
+}
+
+// -> { listed: true, info } | { listed: false } | null when the bundled file could not be read
+async function listedSource(issns) {
+  let db;
+  try { db = await sourceDb(); } catch (e) { return null; }
+  for (const s of issns) {
+    const p = db.byIssn.get(digits(s));
+    if (p == null) continue;
+    const end = db.text.indexOf('\n', p);
+    const f = db.text.slice(p, end < 0 ? db.text.length : end).replace(/\r$/, '').split('\t');
+    return {
+      listed: true, label: db.meta.label,
+      info: {
+        id: f[0], title: f[8] || '', issn: f[1], eissn: f[2], active: f[3].includes('A'), discontinued: f[3].includes('D'),
+        discYear: f[6] || '', coverageStart: f[4] || '', coverageEnd: f[5] || '', publisher: f[9] || '',
+        openAccess: f[3].includes('O') ? 'YES' : 'NO', sourceType: f[7] || '', snip: null,
+        subjects: (f[10] || '').split(',').filter(Boolean), list: db.meta.label
+      }
+    };
+  }
+  return { listed: false, label: db.meta.label };
+}
 
 // ---------- Scopus ----------
 function parseSourceIds(html) {
@@ -153,7 +206,15 @@ function parseSubjects(xml) {
 }
 
 async function directText(url, wantJson) {
-  const r = await serial('scopus', 500, () => fetch(url, { credentials: 'include', headers: { Accept: wantJson ? 'application/json' : 'text/html' } }));
+  let r;
+  // A browser that has never opened Scopus gets a cross-site cookie redirect here, which a service-worker
+  // fetch cannot follow ("Failed to fetch"). That is a missing session, not a broken request.
+  const ask = () => serial('scopus', 400, () => fetch(url, { credentials: 'include', headers: { Accept: wantJson ? 'application/json' : 'text/html' } }));
+  try {
+    r = await ask();
+    for (let i = 1; r.status === 429 && i <= 2; i++) { await sleep(5000 * i); r = await ask(); }   // Scopus throttles bursts
+  } catch (e) { throw new NeedSession('network: ' + (e && e.message || e)); }
+  if (r.status === 429) throw new Error('Scopus is limiting requests; wait a minute and press Refresh');
   const host = new URL(r.url).host;
   if (host !== 'www.scopus.com' || !r.ok) throw new NeedSession('redirect/' + r.status);
   const ct = r.headers.get('content-type') || '';
@@ -162,6 +223,7 @@ async function directText(url, wantJson) {
 }
 
 async function subjectMap() {
+  try { const db = await sourceDb(); if (Object.keys(db.meta.subjects).length > 100) return db.meta.subjects; } catch (e) {}
   const c = await cacheGet('subj', TTL.subj);
   if (c) return c;
   try {
@@ -171,7 +233,10 @@ async function subjectMap() {
   return {};
 }
 
-async function scopusDirect(issns) {
+const csDirect = id => withRetry(async () => parseCiteScore(await directText(`${SCOPUS}/source/citescore/${id}.uri`, true), id));
+
+async function scopusDirect(issns, known) {
+  if (known) return { found: true, info: known, cs: await csDirect(known.id) };     // one request per journal
   let ids = [];
   for (const s of issns) {
     ids = parseSourceIds(await directText(`${SCOPUS}/sources.uri?field=issn&issn=${s}`, false));
@@ -179,9 +244,34 @@ async function scopusDirect(issns) {
   }
   if (!ids.length) return { found: false };
   const id = ids[0];
-  const info = await withRetry(async () => parseSourceInfo(await directText(`${SCOPUS}/api/rest/sources/${id}`, true), id));
   const cs = await withRetry(async () => parseCiteScore(await directText(`${SCOPUS}/source/citescore/${id}.uri`, true), id));
+  let info;
+  try { info = await withRetry(async () => parseSourceInfo(await directText(`${SCOPUS}/api/rest/sources/${id}`, true), id)); }
+  catch (e) { info = bareInfo(id); }
   return { found: true, info, cs };
+}
+
+// Used when Scopus serves the CiteScore but not the source record (seen without a signed-in account)
+const bareInfo = id => ({ id: String(id), partial: true, title: '', issn: '', eissn: '', active: true, coverageStart: '', coverageEnd: '',
+  publisher: '', openAccess: '', sourceType: '', snip: null, subjects: [] });
+
+// One hidden visit to the public Sources page gives the browser the Scopus cookies; after it, direct requests work.
+let warmAt = 0, warmFailAt = 0, warming = null;
+function scopusWarmUp() {
+  if (warming) return warming;
+  warming = (async () => {
+    const tab = await chrome.tabs.create({ url: `${SCOPUS}/sources.uri`, active: false });
+    try {
+      for (let i = 0; i < 40; i++) {                 // up to ~30 s: allows for a Cloudflare check
+        await sleep(750);
+        let p; try { p = await tabRun(tab.id, pageText); } catch (e) { continue; }
+        if (p && p.host === 'www.scopus.com' && /sourceSearchForm/.test(p.html)) { warmAt = Date.now(); return true; }
+      }
+      warmFailAt = Date.now();
+      return false;
+    } finally { chrome.tabs.remove(tab.id).catch(() => {}); }
+  })().finally(() => { warming = null; });
+  return warming;
 }
 
 async function withRetry(fn, tries = 4) {
@@ -191,11 +281,11 @@ async function withRetry(fn, tries = 4) {
   }
 }
 
-async function scopusViaTab(issns) {
+async function scopusViaTab(issns, known) {
   const tab = await chrome.tabs.create({ url: 'about:blank', active: false });
   try {
-    let ids = [];
-    for (const s of issns) {
+    let ids = known ? [known.id] : [];
+    if (!known) for (const s of issns) {
       await tabGo(tab.id, `${SCOPUS}/sources.uri?field=issn&issn=${s}`);
       let p;
       for (let i = 0; i < 20; i++) {                 // wait out a Cloudflare check if one appears
@@ -219,8 +309,11 @@ async function scopusViaTab(issns) {
       }
       throw new LoginRequired(url);
     };
-    const info = await withRetry(async () => parseSourceInfo(await readJson(`${SCOPUS}/api/rest/sources/${id}`), id));
     const cs = await withRetry(async () => parseCiteScore(await readJson(`${SCOPUS}/source/citescore/${id}.uri`), id));
+    if (known) return { found: true, info: known, cs };
+    let info;
+    try { info = await withRetry(async () => parseSourceInfo(await readJson(`${SCOPUS}/api/rest/sources/${id}`), id)); }
+    catch (e) { info = bareInfo(id); }
     return { found: true, info, cs };
   } finally {
     chrome.tabs.remove(tab.id).catch(() => {});
@@ -233,29 +326,62 @@ async function scopusLookup(issns, force) {
   if (!issns.length) return { error: 'noissn' };
   const key = 'sc:' + issns.join(',');
   if (!force) { const c = await cacheGet(key, TTL.scopus); if (c) return { ...c, cached: true }; }
-  if (Date.now() - scopusLoginFailAt < 120000) return { error: 'login' };
+  if (Date.now() - scopusLoginFailAt < 120000) {
+    const l = await listedSource(issns);                 // Scopus was unreachable a moment ago: answer from the list
+    if (l && l.listed) return { found: true, info: l.info, cs: { currentYear: '', years: [] }, offline: 'login', searched: issns, fetched: Date.now() };
+    return l ? { found: false, offline: 'login', list: l.label, searched: issns, fetched: Date.now() } : { error: 'login' };
+  }
   return once(key, () => scopusFetch(issns, key));
 }
 
 async function scopusFetch(issns, key) {
-  // Scopus Sources matches only the ISSN it stores (often the print one), so complete the pair first
-  if (issns.length < 2) for (const s of [...issns]) {
-    try { const j = await crossrefJournal(s); if (j) for (const x of j.issns) if (!issns.includes(x)) issns.push(x); } catch (e) {}
+  // 1. The bundled official source list answers "is it in Scopus, under which id, is it still covered" at once
+  let listed = await listedSource(issns);
+  if (!(listed && listed.listed) && issns.length < 2) {
+    // Scopus stores one ISSN per title (often the print one): complete the pair, then look again
+    for (const s of [...issns]) {
+      try { const j = await crossrefJournal(s); if (j) for (const x of j.issns) if (!issns.includes(x)) issns.push(x); } catch (e) {}
+    }
+    if (issns.length > 1) listed = await listedSource(issns);
   }
+  const known = listed && listed.listed ? listed.info : null;
+  const noCs = { currentYear: '', years: [] };
+  // What the list alone can say when Scopus itself cannot be read (never cached, so the next try goes live again)
+  const fromList = why => known ? { found: true, info: known, cs: noCs, offline: why, searched: issns, fetched: Date.now() }
+    : listed ? { found: false, offline: why, list: listed.label, searched: issns, fetched: Date.now() } : null;
+
+  // 2. Live CiteScore, rank and percentile from Scopus
   let res;
   try {
-    res = await scopusDirect(issns);
+    res = await scopusDirect(issns, known);
   } catch (e) {
-    if (e instanceof BadPayload) return { error: 'fail', detail: 'Scopus returned inconsistent data; try refresh' };
-    if (!(e instanceof NeedSession)) throw e;
-    try { res = await serial('scopusTab', 0, () => scopusViaTab(issns)); }
-    catch (e2) {
-      if (e2 instanceof LoginRequired || e2 instanceof NeedSession) { scopusLoginFailAt = Date.now(); return { error: 'login' }; }
-      if (e2 instanceof BadPayload) return { error: 'fail', detail: 'Scopus returned inconsistent data; try refresh' };
-      throw e2;
+    if (e instanceof BadPayload) return fromList('nodata') || { error: 'fail', detail: 'Scopus returned inconsistent data; try refresh' };
+    if (!(e instanceof NeedSession)) return fromList('fail') || { error: 'fail', detail: String(e && e.message || e) };
+    // No Scopus session in this browser yet: open the public Sources page once in a hidden tab, then ask again
+    let warmed = false;
+    if (Date.now() - warmAt > 60000 && Date.now() - warmFailAt > 120000) { try { warmed = await scopusWarmUp(); } catch (e0) {} }
+    if (warmed) {
+      try { res = await scopusDirect(issns, known); }
+      catch (e1) { if (e1 instanceof BadPayload) return fromList('nodata') || { error: 'fail', detail: 'Scopus returned inconsistent data; try refresh' }; }
+    }
+    if (!res) {
+      try {
+        res = await serial('scopusTab', 0, () => {
+          if (Date.now() - scopusLoginFailAt < 120000) throw new LoginRequired('just failed');    // do not queue one tab per journal
+          return scopusViaTab(issns, known);
+        });
+      }
+      catch (e2) {
+        if (e2 instanceof LoginRequired || e2 instanceof NeedSession) scopusLoginFailAt = Date.now();
+        return fromList('login') || (e2 instanceof BadPayload ? { error: 'fail', detail: 'Scopus returned inconsistent data; try refresh' } : { error: 'login' });
+      }
     }
   }
-  if (res.found) res.subjectNames = await subjectMap();
+  if (res.found) {
+    // a title Scopus added after the bundled list was issued still gets its status from the live record
+    if (!known && listed) res.info.list = '';
+    res.subjectNames = await subjectMap();
+  }
   res.searched = issns;
   res.fetched = Date.now();
   await cacheSet(key, res);
@@ -291,8 +417,8 @@ function mjlScrape(issn) {
   return { ready: true, count: n, results: out };
 }
 
-// Two background MJL tabs work in parallel during a batch and close when the queue goes idle
-const MJL_SLOTS = 2;
+// A few background MJL tabs work in parallel during a batch and close when the queue goes idle
+const MJL_SLOTS = 3;
 const mjlTabs = new Array(MJL_SLOTS).fill(null);
 let mjlNext = 0, mjlBusy = 0, mjlIdle = null;
 async function mjlTabId(slot) {
@@ -346,9 +472,18 @@ async function mjlLookup(issns, force) {
 }
 
 // ---------- Crossref ----------
+// Crossref's public pool allows one search per second and a few single-record reads per second, one at a time.
+// Going faster only earns HTTP 429, which used to leave papers "Unresolved".
 async function crossref(path) {
-  let r = await serial('crossref', 200, () => fetch('https://api.crossref.org' + path, { headers: { Accept: 'application/json' } }));
-  if (r.status === 429) { await sleep(3000); r = await serial('crossref', 200, () => fetch('https://api.crossref.org' + path, { headers: { Accept: 'application/json' } })); }
+  const search = /[?&]query/.test(path);
+  const ask = () => serial(search ? 'crossrefSearch' : 'crossrefRecord', search ? 1050 : 220,
+    () => fetch('https://api.crossref.org' + path, { headers: { Accept: 'application/json' } }), true);
+  let r = await ask();
+  for (let i = 1; (r.status === 429 || r.status >= 500) && i <= 4; i++) {
+    const after = parseInt(r.headers.get('retry-after') || '', 10);
+    await sleep(Math.min(20000, (after > 0 ? after * 1000 : 0) + 1500 * i));
+    r = await ask();
+  }
   if (r.status === 404) return null;
   if (!r.ok) throw new Error('crossref ' + r.status);
   return (await r.json()).message;
@@ -411,6 +546,7 @@ function similarity(a, b) {                       // 1 - normalized Levenshtein 
 }
 const yearOf = it => (((it.issued || it.published || {})['date-parts'] || [[]])[0] || [])[0] || 0;
 
+const TYPE_RANK = { 'journal-article': 0, 'proceedings-article': 1, 'book-chapter': 1, 'posted-content': 4 };
 async function resolvePaper({ title, year, owner, prefix, force }) {
   const nt = normTitle(title);
   if (nt.length < 8) return { matched: false };
@@ -419,7 +555,7 @@ async function resolvePaper({ title, year, owner, prefix, force }) {
     const c = await cacheGet(key, TTL.paper); if (c) return c;
     const miss = await cacheGet('rpx:' + nt.slice(0, 200), TTL.miss); if (miss) return miss;
   }
-  const q = '/works?rows=5&select=DOI,title,container-title,ISSN,issn-type,author,type,issued,published,event'
+  const q = '/works?rows=8&select=DOI,title,container-title,ISSN,issn-type,author,type,issued,published,event'
     + '&query.bibliographic=' + encodeURIComponent(title.replace(/&/g, ' ')) +(owner ? '&query.author=' + encodeURIComponent(owner) : '');
   const m = await crossref(q);
   let best = null;
@@ -430,7 +566,10 @@ async function resolvePaper({ title, year, owner, prefix, force }) {
     if (!same) continue;
     const y = yearOf(it);
     if (year && y && Math.abs(+year - y) > 2) continue;
-    best = it; break;
+    // the same title often exists as a preprint and as the published article: the published record wins
+    const rank = TYPE_RANK[it.type] ?? 2;
+    if (!best || rank < best.rank) best = Object.assign(it, { rank });
+    if (rank === 0) break;
   }
   if (!best) { const miss = { matched: false }; await cacheSet('rpx:' + nt.slice(0, 200), miss); return miss; }  // short-lived: Crossref may index it later
   const res = {
@@ -523,6 +662,29 @@ async function jcrLookup(issns) {
   return { imported: true, meta: jcrMeta, rows };
 }
 
+// ---------- connection check (Settings page) ----------
+async function selfTest(which) {
+  const t0 = Date.now();
+  const done = (ok, note) => ({ ok, note, ms: Date.now() - t0 });
+  try {
+    if (which === 'list') { const db = await sourceDb(); return done(db.byIssn.size > 40000, `${db.meta.sources} sources, list of ${db.meta.label}`); }
+    if (which === 'crossref') { const j = await crossrefJournal('0028-0836'); return done(!!(j && /nature/i.test(j.title)), j ? j.title : 'no answer'); }
+    if (which === 'core') { const r = await coreSearch('ICSE', 'acronym'); return done(r.length > 0, r.length ? `${r.length} rows read` : 'no rows'); }
+    if (which === 'mjl') { const r = await mjlLookup(['0028-0836'], true); return done(r.found === true, r.found ? r.core : (r.error || 'not found')); }
+    if (which === 'scopus') {
+      scopusLoginFailAt = 0;
+      const r = await scopusLookup(['0028-0836'], true);
+      if (r.found && !r.offline) { const y = r.cs.years.filter(x => x.status === 'Complete').pop(); return done(true, y ? `CiteScore ${y.year}: ${y.citeScore}` : 'record read'); }
+      return done(false, r.offline ? 'Scopus could not be read; only the bundled list answers' : (r.detail || r.error || 'no answer'));
+    }
+    return done(false, 'unknown test');
+  } catch (e) { return done(false, String(e && e.message || e)); }
+}
+
+chrome.runtime.onInstalled.addListener(d => {
+  if (d.reason === 'install') chrome.tabs.create({ url: chrome.runtime.getURL('options.html?welcome=1') });
+});
+
 // ---------- message router ----------
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   (async () => {
@@ -536,6 +698,9 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       case 'resolvePaper': return resolvePaper(msg);
       case 'journalByName': return journalByName(msg.name);
       case 'core': return coreLookup(msg);
+      case 'selfTest': return selfTest(msg.which);
+      case 'scopusReset': scopusLoginFailAt = 0; warmFailAt = 0; return { ok: true };
+      case 'listInfo': { const db = await sourceDb(); return { label: db.meta.label, sources: db.meta.sources }; }
       default: return { error: 'unknown' };
     }
   })().then(reply, e => reply({ error: 'fail', detail: String(e && e.message || e) }));

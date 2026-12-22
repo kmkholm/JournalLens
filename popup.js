@@ -15,20 +15,33 @@ function renderJournal(title, sub) {
 }
 
 function renderScopus(r) {
-  if (r.error === 'login') return show('#c-scopus', `<span class="badge warn">Could not open a Scopus session</span>
-    <p>Open <a href="https://www.scopus.com/sources.uri" target="_blank">scopus.com</a> once in this browser (free Scopus Preview or your institutional login is enough), then try again.</p>`);
+  const reach = `<p>Scopus could not be read from this browser. Open <a href="https://www.scopus.com/sources.uri" target="_blank">scopus.com</a> once
+    (no account is needed; wait until the page loads), then press <a href="#" class="retry">Refresh</a>.</p>`;
+  if (r.error === 'login') return show('#c-scopus', `<span class="badge warn">Scopus could not be read</span>${reach}`);
   if (r.error === 'noissn') return show('#c-scopus', `<span class="badge warn">No ISSN found for this page</span>`);
   if (r.error) return show('#c-scopus', `<span class="badge warn">Scopus request failed</span> <small class="num">${esc(r.detail || '')}</small>`);
   if (!r.found) return show('#c-scopus', `<span class="badge no">Not indexed in Scopus</span>
-    <div class="src">Scopus Sources returned no title for ISSN <span class="num">${esc((r.searched || []).join(' · '))}</span>.
+    <div class="src">${r.offline ? `The official Scopus source list (${esc(r.list || '')}) has no title with` : 'Scopus Sources returned no title for'} ISSN <span class="num">${esc((r.searched || []).join(' · '))}</span>.
     <a href="https://www.scopus.com/sources.uri" target="_blank">Check manually</a></div>`);
 
   const info = r.info, names = r.subjectNames || {};
+  const status = info.discontinued
+    ? `<div class="summary bad">Discontinued by Scopus${info.discYear ? ` in <span class="num">${esc(info.discYear)}</span>` : ''} — on the official list of discontinued titles. Coverage: <span class="num">${esc(info.coverageStart)}–${esc(info.coverageEnd)}</span></div>`
+    : !info.active ? `<div class="summary bad">Inactive in Scopus — no new content is added (ceased, renamed or merged). Last coverage year: <span class="num">${esc(info.coverageEnd)}</span></div>` : '';
+  if (r.offline === 'login' || r.offline === 'fail') {
+    return show('#c-scopus', `${status}<span class="badge ok">Indexed in Scopus</span> <span class="badge warn">CiteScore not read</span>${reach}
+      <div class="kv">
+        ${info.title ? `<div class="k">Title</div><div class="v">${esc(info.title)}</div>` : ''}
+        ${info.publisher ? `<div class="k">Publisher</div><div class="v">${esc(info.publisher)}</div>` : ''}
+        ${info.coverageStart ? `<div class="k">Scopus coverage</div><div class="v">${esc(info.coverageStart)}–${esc(info.coverageEnd)}</div>` : ''}
+      </div>
+      <div class="src">Status from Elsevier's official Scopus source list (${esc(info.list || '')}) ·
+        <a href="https://www.scopus.com/sourceid/${esc(info.id)}" target="_blank">Open in Scopus</a></div>`);
+  }
   const cur = r.cs.years.find(y => y.year === r.cs.currentYear && y.status === 'Complete')
            || [...r.cs.years].reverse().find(y => y.status === 'Complete');
   const tracker = r.cs.years.find(y => y.status === 'In-Progress');
-  let html = '';
-  if (!info.active) html += `<div class="summary" style="background:#fdecec;border-color:#f3b0b0">⚠ Inactive / discontinued in Scopus — last coverage year: <span class="num">${esc(info.coverageEnd)}</span></div>`;
+  let html = status;
   if (cur && cur.ranks.length) {
     const best = cur.ranks[0];
     const q = quartile(best.percentile);
@@ -46,16 +59,16 @@ function renderScopus(r) {
     html += `<div class="hero"><div class="metric"><div class="v">${esc(cur.citeScore || '—')}</div><div class="l">CiteScore ${esc(cur.year)}</div></div></div>
       <span class="badge warn">No category rank for this year</span>`;
   } else {
-    html += `<span class="badge warn">Indexed in Scopus but no official CiteScore yet</span>`;
+    html += `<span class="badge ok">Indexed in Scopus</span> <span class="badge warn">No official CiteScore yet</span>`;
   }
   html += `<div class="kv">
     ${tracker ? `<div class="k">CiteScoreTracker ${esc(tracker.year)}</div><div class="v">${esc(tracker.citeScore)} <small>(updated monthly — not official)</small></div>` : ''}
     ${info.snip ? `<div class="k">SNIP ${esc(info.snip.year)}</div><div class="v">${esc(info.snip.value)}</div>` : ''}
-    <div class="k">Publisher</div><div class="v">${esc(info.publisher)}</div>
-    <div class="k">Scopus coverage</div><div class="v">${esc(info.coverageStart)}–${esc(info.coverageEnd)}</div>
-    <div class="k">Open access</div><div class="v">${info.openAccess === 'NO' ? 'No' : esc(info.openAccess || '—')}</div>
+    ${info.publisher ? `<div class="k">Publisher</div><div class="v">${esc(info.publisher)}</div>` : ''}
+    ${info.coverageStart ? `<div class="k">Scopus coverage</div><div class="v">${esc(info.coverageStart)}–${esc(info.coverageEnd)}</div>` : ''}
+    <div class="k">Open access</div><div class="v">${info.openAccess === 'YES' ? 'Yes' : info.openAccess === 'NO' ? 'No' : esc(info.openAccess || '—')}</div>
   </div>
-  <div class="src">Source: Scopus (Elsevier)${cur ? ` — CiteScore calculated ${fmtDate(cur.calculated)}` : ''}${r.cached ? ' — cached' : ''} ·
+  <div class="src">Source: Scopus (Elsevier)${cur ? ` — CiteScore calculated ${fmtDate(cur.calculated)}` : ''}${info.list ? ` — status from the source list of ${esc(info.list)}` : ''}${r.cached ? ' — cached' : ''} ·
     <a href="https://www.scopus.com/sourceid/${esc(info.id)}" target="_blank">Open in Scopus</a></div>`;
   show('#c-scopus', html);
 }
@@ -166,7 +179,7 @@ async function runJournal(issns, label) {
   const pW = send({ type: 'mjl', issns, force: f }).then(r => { inWos = r && r.found === true ? true : r && r.found === false ? false : undefined; renderWos(r || {}, issns[0]); return r; });
   send({ type: 'scopus', issns, force: f }).then(r => {
     renderScopus(r || {});
-    if (r && r.found && !label) renderJournal(r.info.title, `${r.info.publisher} · ISSN ${issns.join(' · ')}`);
+    if (r && r.found && r.info.title && (!label || /^ISSN /.test(label.title || ''))) renderJournal(r.info.title, `${r.info.publisher ? r.info.publisher + ' · ' : ''}ISSN ${issns.join(' · ')}`);
   });
   const jr = await send({ type: 'jcr', issns });
   await pW.catch(() => {});
@@ -242,6 +255,10 @@ async function manual(q) {
   if (q) return searchTitle(q, false);
 }
 
+document.addEventListener('click', e => {
+  if (!e.target.classList || !e.target.classList.contains('retry')) return;
+  e.preventDefault(); send({ type: 'scopusReset' }); $('#refresh').click();
+});
 $('#search').onsubmit = e => { e.preventDefault(); state.force = false; manual($('#q').value); };
 $('#opts').onclick = e => { e.preventDefault(); chrome.runtime.openOptionsPage(); };
 $('#refresh').onclick = e => {

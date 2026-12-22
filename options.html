@@ -5,24 +5,63 @@
 <title>JournalLens — Settings</title>
 <link rel="stylesheet" href="popup.css">
 <style>
-  body { width: auto; max-width: 760px; margin: 0 auto; max-height: none; }
+  body { width: auto; max-width: 760px; margin: 0 auto; max-height: none; padding-bottom: 20px; }
   .card .body p { margin: 6px 0; }
-  textarea { width: 100%; min-height: 90px; font: 13px/1.5 Consolas, monospace; padding: 8px; border: 1.5px solid var(--line); border-radius: 8px; }
+  textarea { width: 100%; min-height: 90px; font: 13px/1.5 Arial, Helvetica, sans-serif; padding: 8px; border: 1px solid #c6c9cc; border-radius: 3px; }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
-  button.b { padding: 7px 14px; border: 0; border-radius: 8px; background: var(--brand); color: #fff; font: inherit; font-weight: 700; cursor: pointer; }
-  button.g { background: #6c757d; }
+  button.b { padding: 6px 14px; border: 1px solid var(--brand); border-radius: 3px; background: var(--brand); color: #fff; font: inherit; cursor: pointer; }
+  button.b:hover { background: #163f5b; }
+  button.g { background: #fff; color: var(--ink); border-color: #c6c9cc; }
+  button.g:hover { background: #f5f5f5; }
+  button.b:disabled { opacity: .6; cursor: default; }
   #status, #jstatus, #cstatus { font-weight: 700; }
   ol { margin: 4px 0; padding-inline-start: 22px; }
+  #welcome { margin: 12px; padding: 12px 14px; background: #e8f0fe; border-left: 3px solid #1a73e8; }
+  #welcome h3 { margin: 0 0 4px; font-size: 15px; }
+  #welcome ol { margin: 6px 0 0; }
+  table.chk { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+  table.chk td { padding: 6px 4px; border-bottom: 1px solid #eee; vertical-align: top; }
+  table.chk td.s { width: 92px; }
+  table.chk td.n { color: var(--muted); font-size: 12px; }
+  table.chk small { color: var(--muted); display: block; }
 </style>
 </head>
 <body>
 <header class="top">
   <div class="brand"><img src="icons/icon48.png" alt="" width="34" height="34">
-    <div><div class="name">JournalLens — Settings</div><div class="tag">No third-party databases: Scopus, Clarivate and Crossref only</div></div></div>
+    <div><div class="name">JournalLens — Settings</div><div class="tag">Official sources only: Scopus, Clarivate, CORE and Crossref</div></div></div>
 </header>
 
+<div id="welcome" hidden>
+  <h3>JournalLens is installed</h3>
+  <div>Nothing else has to be set up and no account is needed.</div>
+  <ol>
+    <li>Open any <a href="https://scholar.google.com/" target="_blank">Google Scholar</a> profile or search page: the badges and the summary appear by themselves.</li>
+    <li>On an article page, click the JournalLens icon in the toolbar (pin it from the puzzle-piece menu).</li>
+    <li>The check below shows whether this browser reaches every source.</li>
+  </ol>
+  <p style="margin:8px 0 0"><b>About the tabs that open by themselves:</b> while it works, JournalLens may open one or more tabs in the background
+  (scopus.com and mjl.clarivate.com) and close them again after a few seconds. This is intended: it reads each answer from the official page itself,
+  so that the quartile and the Web of Science index you see are the correct ones. Nothing is typed or changed on those pages.</p>
+</div>
+
 <section class="card">
-  <h2><span class="dot au"></span>My name as it appears on papers</h2>
+  <h2><span class="dot"></span>Connection check</h2>
+  <div class="body">
+    <p>Tests every source from this browser. If a row fails, the note next to it says what to do.</p>
+    <table class="chk">
+      <tr data-t="list"><td class="s"><span class="badge info">—</span></td><td><b>Scopus source list (bundled)</b><small>Indexed / inactive / discontinued, without any connection</small></td><td class="n"></td></tr>
+      <tr data-t="crossref"><td class="s"><span class="badge info">—</span></td><td><b>Crossref</b><small>DOI, ISSN and author order</small></td><td class="n"></td></tr>
+      <tr data-t="scopus"><td class="s"><span class="badge info">—</span></td><td><b>Scopus (live)</b><small>CiteScore, rank, percentile and quartile</small></td><td class="n"></td></tr>
+      <tr data-t="mjl"><td class="s"><span class="badge info">—</span></td><td><b>Clarivate Master Journal List</b><small>Web of Science index</small></td><td class="n"></td></tr>
+      <tr data-t="core"><td class="s"><span class="badge info">—</span></td><td><b>CORE portal</b><small>Conference rank</small></td><td class="n"></td></tr>
+    </table>
+    <div class="row"><button class="b" id="runCheck">Run the check</button><span id="chkNote" class="src" style="margin:0"></span></div>
+  </div>
+</section>
+
+<section class="card">
+  <h2><span class="dot"></span>My name as it appears on papers</h2>
   <div class="body">
     <p>One variant per line (given name then family name), e.g. <span class="num">Ahmad Al-Saleh</span> or <span class="num">A. Al-Saleh</span>. Matching uses the family name plus the first initial.</p>
     <textarea id="names" placeholder="Ahmad Al-Saleh&#10;A. Al-Saleh"></textarea>
@@ -31,15 +70,18 @@
 </section>
 
 <section class="card">
-  <h2><span class="dot wos"></span>Google Scholar</h2>
+  <h2><span class="dot"></span>Google Scholar</h2>
   <div class="body">
-    <p>JournalLens runs by itself on Google Scholar: profile pages get a statistics panel and a badge row under every paper; search and "Cited by" pages get a badge row under every result.</p>
+    <p>JournalLens runs by itself on Google Scholar: profile pages get a summary and a badge row under every paper; search and "Cited by" pages get a badge row under every result.</p>
+    <p>During the analysis a few tabs may open in the background (scopus.com, mjl.clarivate.com) and close by themselves. This is intended:
+    the answers are read from the official pages so that the result is the correct one.</p>
     <label class="row"><input type="checkbox" id="auto"> Analyse Scholar pages automatically when they open</label>
+    <label class="row"><input type="checkbox" id="all"> On a profile, load and analyse the whole publication list (not only the first 20 papers)</label>
   </div>
 </section>
 
 <section class="card">
-  <h2><span class="dot jcr"></span>Official Impact Factor file (JCR)</h2>
+  <h2><span class="dot"></span>Official Impact Factor file (JCR)</h2>
   <div class="body">
     <p>The Journal Impact Factor belongs to Clarivate and is not published for free; extensions that "show" it without a subscription copy unofficial lists, which is why they are wrong. JournalLens shows it only from the official JCR export:</p>
     <ol>
@@ -53,14 +95,14 @@
 </section>
 
 <section class="card">
-  <h2><span class="dot sc"></span>Cache</h2>
+  <h2><span class="dot"></span>Cache</h2>
   <div class="body">
-    <p>Scopus results are kept for 7 days, Master Journal List results for 30 days and paper matches for 30 days. "Refresh" bypasses the cache.</p>
+    <p>Scopus and Master Journal List results are kept for 30 days, paper matches for 30 days. "Refresh" bypasses the cache.</p>
     <div class="row"><button class="b g" id="clearCache">Clear cache</button><span id="cstatus"></span></div>
   </div>
 </section>
 <section class="card">
-  <h2><span class="dot jcr"></span>About</h2>
+  <h2><span class="dot"></span>About</h2>
   <div class="body about">
     <img src="icons/icon128.png" alt="" width="64" height="64">
     <div>
@@ -68,6 +110,7 @@
       <div>Developed by <b>Dr. Mohammed Tawfik</b></div>
       <div>Website: <a href="https://kmkholm.github.io/" target="_blank">https://kmkholm.github.io/</a></div>
       <div>E-mail: <a href="mailto:kmkhol01@gmail.com">kmkhol01@gmail.com</a></div>
+      <div class="src" id="listInfo"></div>
     </div>
   </div>
 </section>

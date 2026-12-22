@@ -54,7 +54,7 @@
     const years = vy.match(/\b(19|20)\d{2}\b/g);
     const year = years ? +years[years.length - 1] : 0;
     const venue = nb(vy.replace(/,?\s*\b(19|20)\d{2}\b\s*$/, ''));
-    const cited = [...div.querySelectorAll('.gs_fl a')].map(a => a.textContent).find(x => /^Cited by \d+/.test(x));
+    const cited = ([...div.querySelectorAll('.gs_fl a')].find(a => /[?&]cites=/.test(a.getAttribute('href') || '')) || {}).textContent;   // any interface language
     return {
       title, titleTruncated: /…$|\.\.\.$/.test(title), authorsTxt, venue,
       venueTruncated: /…|\.\.\./.test(venue) || /^…/.test(vy),
@@ -111,6 +111,7 @@
     const fam = targetNames().filter(Boolean).map(n => splitName(n).family)[0] || '';
     const paper = await send({ type: 'resolvePaper', title: p.title.replace(/\s*(…|\.\.\.)$/, ''), prefix: !!p.titleTruncated, year: p.year, owner: fam, force: S.force });
     rec.paper = paper && paper.matched ? paper : null;
+    rec.crossrefDown = !!(paper && paper.error);            // Crossref not reached: say so instead of "Unresolved"
     rec.kind = rec.paper ? kindOf(rec.paper.type) : (v.preprint ? 'preprint' : '');
     let issns = rec.paper ? rec.paper.issns : [];
     if (!rec.paper && !v.preprint && v.name && !p.venueTruncated) {
@@ -137,7 +138,9 @@
       if (sc && sc.error === 'login') S.loginProblem = true;
       if (jc && jc.imported) S.jcrImported = true;
       renderRow(rec); renderStats();
-      rec.mjl = await jm.mjl;
+      // WoS is read through a background tab and is the slowest source: let the next paper start meanwhile
+      jm.mjl.then(m => { rec.mjl = m; }, () => {}).then(() => { if (S.recs.get(el) === rec) { rec.state = 'done'; renderRow(rec); renderStats(); } });
+      return;
     }
     rec.state = 'done';
     renderRow(rec); renderStats();
@@ -162,9 +165,11 @@
       const pubY = rec.p.year || (rec.paper && rec.paper.year);
       let y = S.qMode === 'pub' ? citeScoreYear(sc.cs, pubY) : citeScoreYear(sc.cs);
       if (!y && S.qMode === 'pub') { y = citeScoreYear(sc.cs); c.csNote = '*'; }
-      c.sq = bestQuartile(y) || (y ? 'NR' : '');
+      c.sq = bestQuartile(y) || (y ? 'NR' : 'IN');       // IN = indexed, no CiteScore read (new title, or Scopus unreachable)
       c.cs = y ? y.citeScore : ''; c.csYear = y ? y.year : '';
-      if (!sc.info.active) c.disc = sc.info.coverageEnd;
+      c.offline = sc.offline === 'login' || sc.offline === 'fail';
+      if (sc.info.discontinued) c.disc = { year: sc.info.discYear || sc.info.coverageEnd, quality: true };
+      else if (!sc.info.active) c.disc = { year: sc.info.coverageEnd, quality: false };
     } else if (sc && sc.found === false) c.sq = 'none';
     if (rec.mjl && rec.mjl.found) c.wos = wosAbbr(rec.mjl.core)[0] || 'WoS';
     else if (rec.mjl && rec.mjl.found === false) c.wos = 'none';
@@ -181,7 +186,7 @@
     if (rec.state === 'loading' || (rec.issns && rec.issns.length && !rec.scopus)) return 'pending';
     if (rec.kind === 'conf' || rec.kind === 'book') return 'conf';
     if (/^Q[1-4]$/.test(c.sq)) return c.sq;
-    if (c.sq === 'NR') return 'nr';
+    if (c.sq === 'NR' || c.sq === 'IN') return 'nr';
     if (c.sq === 'none') return 'none';
     if (rec.kind === 'preprint') return 'preprint';
     return 'unresolved';
@@ -197,11 +202,13 @@
     const c = classify(rec);
     const out = [];
     if (/^Q[1-4]$/.test(c.sq)) out.push(`<span class="mz-b mz-${c.sq}" title="Scopus best quartile, CiteScore ${esc(c.csYear)}${c.csNote ? ' (no official CiteScore for the publication year yet; latest shown)' : ''}">Scopus ${c.sq}${c.csNote} · CS ${esc(c.cs)}</span>`);
-    else if (c.sq === 'NR') out.push(`<span class="mz-b mz-grey">Scopus · CS ${esc(c.cs)} (no rank)</span>`);
+    else if (c.sq === 'NR') out.push(`<span class="mz-b mz-in">Scopus · CS ${esc(c.cs)} (no rank)</span>`);
+    else if (c.sq === 'IN') out.push(`<span class="mz-b mz-in" title="${c.offline ? 'Listed in the official Scopus source list. The CiteScore could not be read from Scopus just now: press Refresh later.' : 'Indexed in Scopus; no official CiteScore for it yet'}">In Scopus${c.offline ? ' · CiteScore not read' : ' · no CiteScore yet'}</span>`);
     else if (c.sq === 'none') out.push('<span class="mz-b mz-no">Not in Scopus</span>');
     else if (rec.scopus && rec.scopus.error === 'login') out.push('<span class="mz-b mz-grey" title="Open scopus.com once, then refresh">Scopus: open scopus.com</span>');
     else if (rec.issns && rec.issns.length && !rec.scopus) out.push('<span class="mz-b mz-wait">Scopus…</span>');
-    if (c.disc) out.push(`<span class="mz-b mz-no" title="Inactive / discontinued in Scopus">Discontinued in Scopus (${esc(c.disc)})</span>`);
+    if (c.disc && c.disc.quality) out.push(`<span class="mz-b mz-no" title="On the official list of titles discontinued by Scopus">Discontinued by Scopus${c.disc.year ? ' (' + esc(c.disc.year) + ')' : ''}</span>`);
+    else if (c.disc) out.push(`<span class="mz-b mz-grey" title="Scopus no longer adds new content of this title (ceased, renamed or merged)">Inactive in Scopus${c.disc.year ? ' (last ' + esc(c.disc.year) + ')' : ''}</span>`);
     if (c.wos && c.wos !== 'none') out.push(`<span class="mz-b mz-wos">${esc(c.wos)}</span>`);
     else if (c.wos === 'none') out.push('<span class="mz-b mz-no">Not in WoS</span>');
     else if (rec.issns && rec.issns.length && rec.state !== 'done') out.push('<span class="mz-b mz-wait">WoS…</span>');
@@ -220,7 +227,9 @@
     }
     if (MODE === 'results' && rec.nAuthors) out.push(`<span class="mz-b mz-grey">${rec.nAuthors} author${rec.nAuthors > 1 ? 's' : ''}</span>`);
     if (!rec.paper && !rec.byName && !(rec.core && rec.core.found) && rec.state === 'done' && rec.kind !== 'preprint')
-      out.push('<span class="mz-b mz-grey" title="No exact title match in Crossref and no unique journal-name match">Unresolved</span>');
+      out.push(rec.crossrefDown
+        ? '<span class="mz-b mz-grey" title="Crossref did not answer for this paper (busy or unreachable). Press Refresh in Details to try again.">Crossref not reached</span>'
+        : '<span class="mz-b mz-grey" title="No exact title match in Crossref and no unique journal-name match">Unresolved</span>');
     if (rec.byName) out.push('<span class="mz-b mz-grey" title="Journal identified from its name on Scholar (no matching DOI)">by journal name</span>');
     if (rec.paper) out.push(`<a class="mz-doi" href="https://doi.org/${esc(rec.paper.doi)}" target="_blank" title="${esc(rec.paper.journal)}">DOI</a>`);
     box.innerHTML = out.join('');
@@ -234,7 +243,7 @@
     ui.innerHTML = `
       <div class="mz-head"><div class="mz-brand"><span class="jl-mark">JL</span> JournalLens <small>${esc(profileName)}</small></div><div class="mz-prog" id="mz-prog"></div></div>
       <div class="mz-sumline"><span id="mz-chips"></span>
-        <span class="mz-actions"><button id="mz-all">Load all papers</button><button id="mz-more" class="mz-ghost">Details ▾</button></span></div>
+        <span class="mz-actions"><button id="mz-all">Load all papers</button><button id="mz-more">Details ▾</button></span></div>
       <div id="mz-alert"></div>
       <div id="mz-details" hidden>
         <div class="mz-ctrl">
@@ -245,7 +254,8 @@
         </div>
         <div id="mz-stats"></div>
         <div class="mz-foot">Sources: Scopus · Clarivate Master Journal List · imported JCR file · CORE · Crossref. Click a number to filter the list.
-          Quartiles follow the Scopus definition (Q1 = 75th percentile and above).
+          Quartiles follow the Scopus definition (Q1 = 75th percentile and above). Scopus status (indexed, inactive, discontinued) comes from Elsevier's official source list.
+          A few background tabs may open and close by themselves: that is how the answer is read from the official Scopus and Clarivate pages.
           <span class="mz-dev">JournalLens by <b>Dr. Mohammed Tawfik</b> · <a href="https://kmkholm.github.io/" target="_blank">kmkholm.github.io</a> · <a href="mailto:kmkhol01@gmail.com">kmkhol01@gmail.com</a></span></div>
       </div>`;
     const anchor = document.querySelector('#gsc_a_tw') || document.querySelector('#gsc_a_t');
@@ -260,7 +270,9 @@
   const $ = s => ui.querySelector(s);
 
   $('#mz-mode').addEventListener('change', e => { S.qMode = e.target.value; for (const r of S.recs.values()) renderRow(r); renderStats(); });
+  ui.addEventListener('click', e => { if (e.target.id === 'mz-retry') { e.preventDefault(); $('#mz-refresh').click(); } });
   $('#mz-refresh').addEventListener('click', () => {
+    send({ type: 'scopusReset' });
     S.force = true; S.journals.clear(); S.loginProblem = false;
     const els = [...S.recs.keys()]; S.recs.clear(); els.forEach(enqueue);
     setTimeout(() => { S.force = false; }, 1500);
@@ -289,9 +301,11 @@
   function renderStats() {
     const recs = [...S.recs.values()];
     const total = recs.length;
+    const all = total + S.queue.length;
     const done = recs.filter(r => r.state === 'done').length;
-    $('#mz-prog').textContent = total ? (done < total ? `Analysing ${done}/${total}` : `${total} analysed`) : '';
-    const warn = S.loginProblem ? 'Could not open a Scopus session — open <a href="https://www.scopus.com/sources.uri" target="_blank">scopus.com</a> once in this browser, then press Refresh.' : '';
+    $('#mz-prog').textContent = all ? (done < all ? `Analysing ${done}/${all}` : `${all} analysed`) : '';
+    const offline = recs.some(r => r.scopus && r.scopus.offline && r.scopus.offline !== 'nodata');
+    const warn = (S.loginProblem || offline) ? 'Scopus could not be read from this browser, so CiteScore and quartiles are missing (indexing status still comes from the official source list). Open <a href="https://www.scopus.com/sources.uri" target="_blank">scopus.com</a> once in this browser, wait until the page loads, then <a href="#" id="mz-retry">press Refresh</a>.' : '';
     const cl = new Map(recs.map(r => [r, classify(r)]));
     const sb = r => scopusBucket(r, cl.get(r));
     const count = fn => recs.filter(fn).length;
@@ -355,17 +369,17 @@
   }
 
   // ---------------- charts (right-hand column, under the co-authors list) ----------------
-  const COL = { Q1: '#10b981', Q2: '#f59e0b', Q3: '#f97316', Q4: '#ef4444', none: '#fca5a5', conf: '#7c3aed', other: '#cbd5e1',
-    SCIE: '#4338ca', SSCI: '#6366f1', AHCI: '#a5b4fc', ESCI: '#c7d2fe', 'A*': '#047857', A: '#22c55e', B: '#f59e0b', C: '#f97316',
-    first: '#22d3ee', last: '#7c3aed', sole: '#4338ca', middle: '#94a3b8', unknown: '#e2e8f0' };
+  const COL = { Q1: '#a4cf63', Q2: '#e8d559', Q3: '#fba353', Q4: '#dd5a4e', none: '#d9d9d9', conf: '#8a8f94', other: '#c8ccd0',
+    SCIE: '#1b4f72', SSCI: '#4f81a8', AHCI: '#8fb0cc', ESCI: '#c5d6e4', 'A*': '#5a9e3a', A: '#a4cf63', B: '#e8d559', C: '#fba353',
+    first: '#1b4f72', last: '#4f81a8', sole: '#8fb0cc', middle: '#b8bec4', unknown: '#e3e6e9' };
   const W = 260;
   function hbars(items) {
     const max = Math.max(1, ...items.map(i => i.n)), rh = 16;
     return `<svg viewBox="0 0 ${W} ${items.length * rh + 2}" width="100%" role="img">${items.map((it, i) => {
       const w = Math.round((W - 112) * it.n / max), y = i * rh + 1;
-      return `<text x="0" y="${y + 11}" font-size="10" fill="#475569">${esc(it.label)}</text>`
-        + `<rect x="82" y="${y + 2}" width="${it.n ? Math.max(w, 2) : 0}" height="11" rx="3" fill="${it.color}"/>`
-        + `<text x="${86 + w}" y="${y + 11}" font-size="10" font-weight="700" fill="#0f172a">${it.n}</text>`;
+      return `<text x="0" y="${y + 11}" font-size="10" fill="#555">${esc(it.label)}</text>`
+        + `<rect x="82" y="${y + 2}" width="${it.n ? Math.max(w, 2) : 0}" height="11" fill="${it.color}"/>`
+        + `<text x="${86 + w}" y="${y + 11}" font-size="10" font-weight="700" fill="#222">${it.n}</text>`;
     }).join('')}</svg>`;
   }
   // one 100 % bar per dimension: compact replacement for several donuts
@@ -378,10 +392,10 @@
       g += `<rect x="${x.toFixed(1)}" y="14" width="${w.toFixed(1)}" height="10" fill="${it.color}"><title>${esc(it.label)}: ${it.n}</title></rect>`;
       x += w;
     }
-    if (!tot) g = `<rect x="0" y="14" width="${W - 4}" height="10" rx="3" fill="#f1f5f9"/>`;
-    const legend = items.filter(i => i.n).map(i => `<tspan fill="${i.color === '#cbd5e1' || i.color === '#e2e8f0' ? '#64748b' : i.color}" font-weight="700">${esc(i.label)} ${i.n}</tspan>`).join('  ');
-    return `<svg viewBox="0 0 ${W} 38" width="100%" role="img"><text x="0" y="10" font-size="10.5" font-weight="700" fill="#312e81">${esc(label)}</text>`
-      + `<g>${g}</g><text x="0" y="35" font-size="9.5">${legend || '<tspan fill="#94a3b8">—</tspan>'}</text></svg>`;
+    if (!tot) g = `<rect x="0" y="14" width="${W - 4}" height="10" fill="#f1f3f4"/>`;
+    const legend = items.filter(i => i.n).map(i => `<tspan fill="${i.color}">■</tspan><tspan fill="#444"> ${esc(i.label)} ${i.n}</tspan>`).join('<tspan>  </tspan>');
+    return `<svg viewBox="0 0 ${W} 38" width="100%" role="img"><text x="0" y="10" font-size="10.5" font-weight="700" fill="#444">${esc(label)}</text>`
+      + `<g>${g}</g><text x="0" y="35" font-size="9.5" xml:space="preserve">${legend || '<tspan fill="#999">—</tspan>'}</text></svg>`;
   }
   function stackedYears(recs, cat) {
     const keys = ['Q1', 'Q2', 'Q3', 'Q4', 'conf', 'other'];
@@ -400,10 +414,10 @@
         const h = (base - 10) * n / max; top -= h;
         g += `<rect x="${x.toFixed(1)}" y="${top.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" fill="${COL[k]}"><title>${y} · ${k}: ${n}</title></rect>`;
       }
-      g += `<text x="${(x + bw / 2).toFixed(1)}" y="${(top - 2).toFixed(1)}" text-anchor="middle" font-size="8.5" font-weight="700" fill="#0f172a">${tot(y)}</text>`
-        + `<text x="${(x + bw / 2).toFixed(1)}" y="${base + 10}" text-anchor="middle" font-size="8.5" fill="#64748b">'${String(y).slice(2)}</text>`;
+      g += `<text x="${(x + bw / 2).toFixed(1)}" y="${(top - 2).toFixed(1)}" text-anchor="middle" font-size="8.5" font-weight="700" fill="#222">${tot(y)}</text>`
+        + `<text x="${(x + bw / 2).toFixed(1)}" y="${base + 10}" text-anchor="middle" font-size="8.5" fill="#777">'${String(y).slice(2)}</text>`;
     });
-    return `<svg viewBox="0 0 ${W} 84" width="100%" role="img"><line x1="2" x2="${W - 2}" y1="${base}" y2="${base}" stroke="#e2e8f0"/>${g}</svg>`;
+    return `<svg viewBox="0 0 ${W} 84" width="100%" role="img"><line x1="2" x2="${W - 2}" y1="${base}" y2="${base}" stroke="#e0e0e0"/>${g}</svg>`;
   }
 
   let chartCard = null, chartTimer = null, chartsOpen = true;
@@ -462,12 +476,13 @@
 
   // ---------------- copy as a table (paste into Excel / Word) ----------------
   async function copyResults() {
-    const head = ['Title', 'Year', 'Citations', 'Journal', 'ISSN', 'DOI', 'Type', 'Scopus quartile', 'CiteScore', 'CiteScore year', 'WoS index', 'JIF', 'JIF quartile', 'CORE rank', 'CORE source', 'Author position', 'Authors'];
+    const head = ['Title', 'Year', 'Citations', 'Journal', 'ISSN', 'DOI', 'Type', 'Scopus quartile', 'CiteScore', 'CiteScore year', 'Scopus status', 'WoS index', 'JIF', 'JIF quartile', 'CORE rank', 'CORE source', 'Author position', 'Authors'];
     const lines = [head.join('\t')];
     for (const r of S.recs.values()) {
       const c = classify(r);
       lines.push([r.p.title, r.p.year, r.p.cites, r.paper ? r.paper.journal : (r.byName || r.p.venue), (r.issns || []).join(' '),
-        r.paper ? r.paper.doi : '', r.kind || '', /^Q[1-4]$/.test(c.sq) ? c.sq : (c.sq === 'none' ? 'Not in Scopus' : ''), c.cs, c.csYear,
+        r.paper ? r.paper.doi : '', r.kind || '', /^Q[1-4]$/.test(c.sq) ? c.sq : (c.sq === 'none' ? 'Not in Scopus' : (c.sq === 'IN' || c.sq === 'NR') ? 'In Scopus' : ''), c.cs, c.csYear,
+        c.disc ? (c.disc.quality ? 'Discontinued by Scopus' : 'Inactive') + (c.disc.year ? ' ' + c.disc.year : '') : '',
         c.wos === 'none' ? 'Not in WoS' : c.wos, c.jif, c.jifQ, c.core === 'none' ? 'Not in CORE' : (c.core || ''), r.core && r.core.found ? r.core.source : '', r.pos && r.pos.k ? `${r.pos.k}/${r.pos.n || '?'}` : '',
         r.paper ? r.paper.authors.length : ''].map(x => String(x == null ? '' : x).replace(/\t|\n/g, ' ')).join('\t'));
     }
@@ -480,34 +495,45 @@
   const items = () => MODE === 'profile' ? [...profileTable.querySelectorAll('tr.gsc_a_tr')] : [...resultBox.querySelectorAll('.gs_r.gs_or, .gs_r.gs_scl')];
   function enqueue(el) { S.started = true; if (!S.recs.has(el) && !S.queue.includes(el)) { S.queue.push(el); pump(); } }
   function pump() {
-    while (S.active < 6 && S.queue.length) {
+    while (S.active < 8 && S.queue.length) {
       const el = S.queue.shift();
       S.active++;
       analyze(el).catch(() => {}).finally(() => { S.active--; pump(); });
     }
   }
+  // Scholar shows 20 papers and adds up to 100 per "Show more"; press it until the list is complete
+  let loadingAll = false;
   async function loadAll() {
+    if (loadingAll) return;
+    loadingAll = true;
     const btn = $('#mz-all');
-    btn.disabled = true; btn.textContent = 'Loading all papers…';
-    for (let i = 0; i < 100; i++) {
-      const more = document.querySelector('#gsc_bpf_more');
-      if (!more || more.disabled) break;
+    btn.disabled = true;
+    const more = () => document.querySelector('#gsc_bpf_more');
+    for (let i = 0; i < 200; i++) {
+      const m = more();
+      if (!m || m.disabled) break;
       const before = items().length;
-      more.click();
-      for (let k = 0; k < 40; k++) { await new Promise(r => setTimeout(r, 250)); if (items().length > before) break; }
+      btn.textContent = `Loading papers… ${before}`;
+      m.click();
+      for (let k = 0; k < 60; k++) { await new Promise(r => setTimeout(r, 250)); if (items().length > before || more().disabled) break; }
       if (items().length === before) break;
+      items().forEach(enqueue);
+      await new Promise(r => setTimeout(r, 400));
     }
     items().forEach(enqueue);
-    btn.textContent = 'All papers loaded';
+    btn.textContent = `All ${items().length} papers loaded`;
+    loadingAll = false;
   }
 
   if (MODE === 'profile') new MutationObserver(() => { if (S.started) items().forEach(enqueue); }).observe(profileTable, { childList: true });
-  Promise.all([chrome.storage.sync.get({ scholarAuto: true, myNames: [] })]).then(([{ scholarAuto, myNames }]) => {
+  chrome.storage.sync.get({ scholarAuto: true, scholarAll: true, myNames: [] }).then(({ scholarAuto, scholarAll, myNames }) => {
     S.myNames = myNames || [];
-    if (scholarAuto) items().forEach(enqueue);
-    else {
+    if (scholarAuto) {
+      items().forEach(enqueue);
+      if (MODE === 'profile' && scholarAll) loadAll();         // the whole publication list, not only the first screen
+    } else {
       $('#mz-prog').innerHTML = '<button id="mz-start">Analyse this page</button>';
-      ui.querySelector('#mz-start').onclick = () => items().forEach(enqueue);
+      ui.querySelector('#mz-start').onclick = () => { items().forEach(enqueue); $('#mz-prog').textContent = ''; };
     }
   });
   renderStats();
