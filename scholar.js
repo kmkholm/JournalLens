@@ -167,7 +167,7 @@
       if (!y && S.qMode === 'pub') { y = citeScoreYear(sc.cs); c.csNote = '*'; }
       c.sq = bestQuartile(y) || (y ? 'NR' : 'IN');       // IN = indexed, no CiteScore read (new title, or Scopus unreachable)
       c.cs = y ? y.citeScore : ''; c.csYear = y ? y.year : '';
-      c.offline = sc.offline === 'login' || sc.offline === 'fail';
+      c.offline = sc.offline && sc.offline !== 'norecord' ? sc.offline : '';
       if (sc.info.discontinued) c.disc = { year: sc.info.discYear || sc.info.coverageEnd, quality: true };
       else if (!sc.info.active) c.disc = { year: sc.info.coverageEnd, quality: false };
     } else if (sc && sc.found === false) c.sq = 'none';
@@ -203,7 +203,7 @@
     const out = [];
     if (/^Q[1-4]$/.test(c.sq)) out.push(`<span class="mz-b mz-${c.sq}" title="Scopus best quartile, CiteScore ${esc(c.csYear)}${c.csNote ? ' (no official CiteScore for the publication year yet; latest shown)' : ''}">Scopus ${c.sq}${c.csNote} · CS ${esc(c.cs)}</span>`);
     else if (c.sq === 'NR') out.push(`<span class="mz-b mz-in">Scopus · CS ${esc(c.cs)} (no rank)</span>`);
-    else if (c.sq === 'IN') out.push(`<span class="mz-b mz-in" title="${c.offline ? 'Listed in the official Scopus source list. The CiteScore could not be read from Scopus just now: press Refresh later.' : 'Indexed in Scopus; no official CiteScore for it yet'}">In Scopus${c.offline ? ' · CiteScore not read' : ' · no CiteScore yet'}</span>`);
+    else if (c.sq === 'IN') out.push(`<span class="mz-b mz-in" title="${c.offline === 'nodata' ? 'Listed in the official Scopus source list, but Scopus answered with data JournalLens could not verify, so no CiteScore is shown.' : c.offline ? 'Listed in the official Scopus source list. The CiteScore could not be read from Scopus just now: press Refresh later.' : 'Indexed in Scopus; no official CiteScore for it yet'}">In Scopus${c.offline ? ' · CiteScore not read' : ' · no CiteScore yet'}</span>`);
     else if (c.sq === 'none') out.push('<span class="mz-b mz-no">Not in Scopus</span>');
     else if (rec.scopus && rec.scopus.error === 'login') out.push('<span class="mz-b mz-grey" title="Open scopus.com once, then refresh">Scopus: open scopus.com</span>');
     else if (rec.issns && rec.issns.length && !rec.scopus) out.push('<span class="mz-b mz-wait">Scopus…</span>');
@@ -306,12 +306,15 @@
     $('#mz-prog').textContent = all ? (done < all ? `Analysing ${done}/${all}` : `${all} analysed`) : '';
     const offline = recs.some(r => r.scopus && r.scopus.offline && r.scopus.offline !== 'nodata');
     const warn = (S.loginProblem || offline) ? 'Scopus could not be read from this browser, so CiteScore and quartiles are missing (indexing status still comes from the official source list). Open <a href="https://www.scopus.com/sources.uri" target="_blank">scopus.com</a> once in this browser, wait until the page loads, then <a href="#" id="mz-retry">press Refresh</a>.' : '';
+    const unread = recs.filter(r => r.scopus && r.scopus.offline === 'nodata').length, asked = recs.filter(r => r.scopus).length;
+    const changed = !warn && unread >= 3 && unread > asked / 3
+      ? `CiteScore could not be verified for ${unread} of ${asked} journal papers, so the quartile counts are incomplete. Scopus may have changed its data format: check for a newer JournalLens version.` : '';
     const cl = new Map(recs.map(r => [r, classify(r)]));
     const sb = r => scopusBucket(r, cl.get(r));
     const count = fn => recs.filter(fn).length;
 
     if (MODE === 'results') {
-      $('#mz-alert').innerHTML = warn ? `<span class="mz-warn">${warn}</span>` : '';
+      $('#mz-alert').innerHTML = warn || changed ? `<span class="mz-warn">${warn || changed}</span>` : '';
       const parts = ['Q1', 'Q2', 'Q3', 'Q4'].map(q => `<span class="mz-b mz-${q}">${q} ${count(r => sb(r) === q)}</span>`);
       parts.push(`<span class="mz-b mz-no">Not in Scopus ${count(r => sb(r) === 'none')}</span>`);
       parts.push(`<span class="mz-b mz-grey">Conf/book ${count(r => sb(r) === 'conf')}</span>`);
@@ -321,7 +324,7 @@
       return;
     }
 
-    $('#mz-alert').innerHTML = warn ? `<div class="mz-warn">${warn}</div>` : '';
+    $('#mz-alert').innerHTML = warn || changed ? `<div class="mz-warn">${warn || changed}</div>` : '';
     const cites = fn => recs.filter(fn).reduce((s, r) => s + r.p.cites, 0);
     const pct = n => total ? Math.round(100 * n / total) + '%' : '';
     const tile = (id, label, n, cls, sub) => `<button class="mz-t ${cls}${S.filter === id ? ' mz-on' : ''}" data-f="${id}"><b>${n}</b><span>${label}</span>${sub ? `<small>${sub}</small>` : ''}</button>`;

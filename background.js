@@ -12,6 +12,7 @@ const TTL = { scopus: 30 * DAY, mjl: 30 * DAY, crossref: 7 * DAY, subj: 90 * DAY
 
 class NeedSession extends Error {}
 class LoginRequired extends Error {}
+class NoRecord extends Error {}     // Scopus answered 404: it holds no CiteScore page for this source
 class BadPayload extends Error {}   // Scopus occasionally answers with another record; never shown, retried
 
 // ---------- small helpers ----------
@@ -144,9 +145,22 @@ function parseSourceIds(html) {
   return v.split(',').map(s => s.trim()).filter(Boolean);
 }
 
+const readJsonText = t => { try { return JSON.parse(t) || {}; } catch (e) { throw new BadPayload('not json'); } };
+
 function parseSourceInfo(jsonText, id) {
-  const j = JSON.parse(jsonText);
-  const x = j.response || '';
+  const j = readJsonText(jsonText);
+  if (j.sourceTitle) {                              // plain JSON, served since December 2026
+    const m = {};
+    for (const x of j.metrics || []) if (+x.year > 0) m[x.name] = { value: String(x.value), year: String(x.year) };
+    const cov = j.coverageList || [];
+    return {
+      id: String(id), title: unesc(j.sourceTitle), issn: digits(j.issn), eissn: digits(j.eissn), active: j.sourceActive !== false,
+      coverageStart: cov.length ? String(cov[0].coverageStart || '') : '', coverageEnd: cov.length ? String(cov[cov.length - 1].coverageEnd || '') : '',
+      publisher: unesc(j.publisher || ''), openAccess: j.openAccessIndicator || '', sourceType: '',
+      snip: m.SNIP || null, rp: m.RP || null, subjects: Object.keys(j.fullSubjectAreas || {})
+    };
+  }
+  const x = typeof j.response === 'string' ? j.response : '';
   if (!/<ns2:sourceInfo/.test(x)) throw new BadPayload('unexpected source payload');
   const ab = tag(x, 'abstracts');
   if (tag(ab, 'abstractsId') !== String(id)) throw new BadPayload('source id mismatch');
@@ -169,8 +183,27 @@ function parseSourceInfo(jsonText, id) {
 }
 
 function parseCiteScore(jsonText, id) {
-  const j = JSON.parse(jsonText);
-  const x = j.response || '';
+  const j = readJsonText(jsonText);
+  if (!j.response) {                                // plain JSON, served since December 2026
+    if (!j.yearInfo) {
+      if (Object.keys(j).length) throw new BadPayload('unexpected citescore payload');
+      return { currentYear: '', years: [] };        // {} = a source that never had a CiteScore
+    }
+    const read = (o, status) => Object.keys(o || {}).sort().map(year => {
+      const infos = o[year].metricType || [], info = infos.find(i => i.documentType === 'all') || infos[0] || {};
+      return {
+        year, status, calculated: info.lastCalculatedTimeStamp || '', citeScore: info.rp || '',
+        citations: info.citation || '', documents: info.docCount || '', percentCited: info.percentageCitedBy || '',
+        ranks: (o[year].percentiles || []).filter(r => r.subPercentage !== '' && r.subPercentage != null && !isNaN(+r.subPercentage))
+          .map(r => ({ code: String(r.subCode), rank: +r.rank, total: +r.totalSourceCount, percentile: +r.subPercentage }))
+          .sort((a, b) => b.percentile - a.percentile)
+      };
+    });
+    const years = read(j.yearInfo, 'Complete');
+    if (years.length && !years.some(y => y.citeScore)) throw new BadPayload('unexpected citescore payload');
+    return { currentYear: String(j.lastYear || ''), years: years.concat(read(j.predictor, 'In-Progress')), unnamed: true };
+  }
+  const x = j.response;
   if (!/<ns2:sourceRefPoint /.test(x)) throw new BadPayload('unexpected citescore payload');
   if (tag(x, 'abstractsId') !== String(id)) throw new BadPayload('citescore id mismatch');
   const currentYear = tag(x, 'currentMetricYear');
@@ -214,6 +247,7 @@ async function directText(url, wantJson) {
     r = await ask();
     for (let i = 1; r.status === 429 && i <= 2; i++) { await sleep(5000 * i); r = await ask(); }   // Scopus throttles bursts
   } catch (e) { throw new NeedSession('network: ' + (e && e.message || e)); }
+  if (r.status === 404 && wantJson && new URL(r.url).host === 'www.scopus.com') throw new NoRecord('404');
   if (r.status === 429) throw new Error('Scopus is limiting requests; wait a minute and press Refresh');
   const host = new URL(r.url).host;
   if (host !== 'www.scopus.com' || !r.ok) throw new NeedSession('redirect/' + r.status);
@@ -233,22 +267,35 @@ async function subjectMap() {
   return {};
 }
 
-const csDirect = id => withRetry(async () => parseCiteScore(await directText(`${SCOPUS}/source/citescore/${id}.uri`, true), id));
+// CiteScore + source record. The CiteScore answer no longer names its journal, and Scopus has been seen to answer with
+// another title's data, so it is accepted only when it agrees with the source record (same ISSN, same CiteScore).
+const readSource = (get, id, known) => withRetry(async () => {
+  const cs = parseCiteScore(await get(`${SCOPUS}/source/citescore/${id}.uri`), id);
+  let info = null;
+  try { info = parseSourceInfo(await get(`${SCOPUS}/api/rest/sources/${id}`), id); }
+  catch (e) { if (cs.unnamed) throw e; }
+  if (cs.unnamed) {
+    const last = cs.years.find(y => y.year === cs.currentYear && y.status === 'Complete');
+    if (known) {
+      const own = [known.issn, known.eissn].map(digits).filter(Boolean), got = [info.issn, info.eissn].filter(Boolean);
+      if (own.length && got.length && !got.some(s => own.includes(s))) throw new BadPayload('another journal in the source record');
+    }
+    if (last && info.rp && info.rp.year === last.year && +info.rp.value !== +last.citeScore) throw new BadPayload('CiteScore and source record disagree');
+  }
+  if (known) info = { ...known, snip: (info && info.snip) || known.snip };
+  return { found: true, info: info || bareInfo(id), cs };
+});
+const directJson = url => directText(url, true);
 
 async function scopusDirect(issns, known) {
-  if (known) return { found: true, info: known, cs: await csDirect(known.id) };     // one request per journal
+  if (known) return readSource(directJson, known.id, known);
   let ids = [];
   for (const s of issns) {
     ids = parseSourceIds(await directText(`${SCOPUS}/sources.uri?field=issn&issn=${s}`, false));
     if (ids.length) break;
   }
   if (!ids.length) return { found: false };
-  const id = ids[0];
-  const cs = await withRetry(async () => parseCiteScore(await directText(`${SCOPUS}/source/citescore/${id}.uri`, true), id));
-  let info;
-  try { info = await withRetry(async () => parseSourceInfo(await directText(`${SCOPUS}/api/rest/sources/${id}`, true), id)); }
-  catch (e) { info = bareInfo(id); }
-  return { found: true, info, cs };
+  return readSource(directJson, ids[0], null);
 }
 
 // Used when Scopus serves the CiteScore but not the source record (seen without a signed-in account)
@@ -309,12 +356,7 @@ async function scopusViaTab(issns, known) {
       }
       throw new LoginRequired(url);
     };
-    const cs = await withRetry(async () => parseCiteScore(await readJson(`${SCOPUS}/source/citescore/${id}.uri`), id));
-    if (known) return { found: true, info: known, cs };
-    let info;
-    try { info = await withRetry(async () => parseSourceInfo(await readJson(`${SCOPUS}/api/rest/sources/${id}`), id)); }
-    catch (e) { info = bareInfo(id); }
-    return { found: true, info, cs };
+    return await readSource(readJson, id, known);
   } finally {
     chrome.tabs.remove(tab.id).catch(() => {});
   }
@@ -355,6 +397,7 @@ async function scopusFetch(issns, key) {
   try {
     res = await scopusDirect(issns, known);
   } catch (e) {
+    if (e instanceof NoRecord) return fromList('norecord') || { error: 'fail', detail: 'Scopus has no CiteScore page for this source' };
     if (e instanceof BadPayload) return fromList('nodata') || { error: 'fail', detail: 'Scopus returned inconsistent data; try refresh' };
     if (!(e instanceof NeedSession)) return fromList('fail') || { error: 'fail', detail: String(e && e.message || e) };
     // No Scopus session in this browser yet: open the public Sources page once in a hidden tab, then ask again
@@ -362,7 +405,8 @@ async function scopusFetch(issns, key) {
     if (Date.now() - warmAt > 60000 && Date.now() - warmFailAt > 120000) { try { warmed = await scopusWarmUp(); } catch (e0) {} }
     if (warmed) {
       try { res = await scopusDirect(issns, known); }
-      catch (e1) { if (e1 instanceof BadPayload) return fromList('nodata') || { error: 'fail', detail: 'Scopus returned inconsistent data; try refresh' }; }
+      catch (e1) { if (e1 instanceof NoRecord) return fromList('norecord') || { error: 'fail', detail: 'Scopus has no CiteScore page for this source' };
+        if (e1 instanceof BadPayload) return fromList('nodata') || { error: 'fail', detail: 'Scopus returned inconsistent data; try refresh' }; }
     }
     if (!res) {
       try {

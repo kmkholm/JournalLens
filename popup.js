@@ -59,7 +59,7 @@ function renderScopus(r) {
     html += `<div class="hero"><div class="metric"><div class="v">${esc(cur.citeScore || '—')}</div><div class="l">CiteScore ${esc(cur.year)}</div></div></div>
       <span class="badge warn">No category rank for this year</span>`;
   } else {
-    html += `<span class="badge ok">Indexed in Scopus</span> <span class="badge warn">No official CiteScore yet</span>`;
+    html += `<span class="badge ok">Indexed in Scopus</span> <span class="badge warn">${r.offline === 'nodata' ? 'CiteScore could not be verified' : 'No official CiteScore yet'}</span>`;
   }
   html += `<div class="kv">
     ${tracker ? `<div class="k">CiteScoreTracker ${esc(tracker.year)}</div><div class="v">${esc(tracker.citeScore)} <small>(updated monthly — not official)</small></div>` : ''}

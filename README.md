@@ -83,7 +83,7 @@ journal name in the popup.
 - "Discontinued by Scopus" means the title is on Elsevier's list of discontinued titles; "Inactive" means Scopus no
   longer adds new content (the title ceased, was renamed or merged).
 - The bundled source list is dated in Settings → About. Elsevier does not offer CiteScore for all titles as one file,
-  so CiteScore, rank and percentile are always read live (one request per journal, cached for 30 days).
+  so CiteScore, rank and percentile are always read live (two requests per journal, cached for 30 days).
 - The corresponding author is shown only when the publisher page marks it explicitly.
 - CORE ranks computing conferences; a conference is matched only by exact acronym or a near-identical title.
 
